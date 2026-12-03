@@ -91,8 +91,9 @@ def natural_sorted(items: Iterable[str]) -> list[str]:
 # 字体（Docker 镜像安装 fonts-noto-cjk；本地可用 PROOFSHEET_FONT 指定）
 # ---------------------------------------------------------------------------
 
-_FONT_REGULAR_CANDIDATES = [
-    os.environ.get("PROOFSHEET_FONT", ""),
+# 固定候选字体（不含环境变量部分；环境变量在 _font_candidates 调用时读取，
+# 这样测试用 mock.patch.dict 改环境变量能立即生效，也避免 import 时机问题）。
+_FONT_REGULAR_PATHS = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Regular.otf",
@@ -105,8 +106,7 @@ _FONT_REGULAR_CANDIDATES = [
     "C:/Windows/Fonts/simhei.ttf",
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
 ]
-_FONT_BOLD_CANDIDATES = [
-    os.environ.get("PROOFSHEET_FONT_BOLD", ""),
+_FONT_BOLD_PATHS = [
     "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
     "/usr/share/fonts/opentype/noto/NotoSansCJKsc-Bold.otf",
@@ -120,15 +120,29 @@ _FONT_BOLD_CANDIDATES = [
 _font_cache: dict[tuple[int, bool], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 
 
+def _regular_candidates() -> list[str]:
+    return [os.environ.get("PROOFSHEET_FONT", ""), *_FONT_REGULAR_PATHS]
+
+
+def _bold_candidates() -> list[str]:
+    return [os.environ.get("PROOFSHEET_FONT_BOLD", ""), *_FONT_BOLD_PATHS]
+
 def _font_candidates(bold: bool) -> list[str]:
     """候选字体去重；粗体专用字体找不到时回退到常规 CJK 字体。
 
     这样在只装了一款中文字体（或仅通过 PROOFSHEET_FONT 指定）的环境里，
     册名标题也不会落到不含中文字形的 DejaVu 而出现豆腐块。
     """
-    ordered = list(_FONT_BOLD_CANDIDATES if bold else _FONT_REGULAR_CANDIDATES)
     if bold:
-        ordered.extend(_FONT_REGULAR_CANDIDATES)
+        # PROOFSHEET_FONT_BOLD 优先；未单独指定粗体时，也要让
+        # PROOFSHEET_FONT 的常规中文字体参与回退，而不是直接落到 DejaVu。
+        ordered = _bold_candidates()
+        regular_override = os.environ.get("PROOFSHEET_FONT", "")
+        if regular_override and not os.environ.get("PROOFSHEET_FONT_BOLD"):
+            ordered.insert(1, regular_override)
+        ordered.extend(_regular_candidates())
+    else:
+        ordered = _regular_candidates()
     seen: set[str] = set()
     result: list[str] = []
     for path in ordered:

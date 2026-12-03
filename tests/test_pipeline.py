@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -82,6 +84,38 @@ class NaturalSortTests(unittest.TestCase):
             imaging.natural_sorted(names),
             ["dirA/1.png", "dirA/2.png", "dirB/010.png"],
         )
+
+
+class FontFallbackTests(unittest.TestCase):
+    """粗体字体回退：只指定 PROOFSHEET_FONT 时，粗体标题也要用同一款中文字体，
+    不能直接落到不含中文字形的 DejaVu。"""
+
+    def test_bold_falls_back_to_proofsheet_font_when_no_bold_env(self) -> None:
+        custom = "/tmp/custom-cjk.ttc"
+        with mock.patch.dict(os.environ, {"PROOFSHEET_FONT": custom}, clear=False):
+            os.environ.pop("PROOFSHEET_FONT_BOLD", None)
+            bold = imaging._font_candidates(bold=True)
+            regular = imaging._font_candidates(bold=False)
+        # 常规字体第一位就是 PROOFSHEET_FONT。
+        self.assertEqual(regular[0], custom)
+        # 粗体回退链里必须包含该字体，且排在不含中文的 DejaVu 候选之前。
+        self.assertIn(custom, bold)
+        self.assertLess(bold.index(custom),
+                        bold.index("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"))
+
+    def test_explicit_bold_env_takes_precedence(self) -> None:
+        regular = "/tmp/regular-cjk.ttc"
+        bold_font = "/tmp/bold-cjk.ttc"
+        with mock.patch.dict(os.environ,
+                             {"PROOFSHEET_FONT": regular,
+                              "PROOFSHEET_FONT_BOLD": bold_font}, clear=False):
+            bold = imaging._font_candidates(bold=True)
+        # 显式粗体字体应排在常规回退字体之前。
+        self.assertLess(bold.index(bold_font), bold.index(regular))
+
+    def test_candidates_deduped(self) -> None:
+        bold = imaging._font_candidates(bold=True)
+        self.assertEqual(len(bold), len(set(bold)))
 
 
 class StationPoolTests(unittest.TestCase):

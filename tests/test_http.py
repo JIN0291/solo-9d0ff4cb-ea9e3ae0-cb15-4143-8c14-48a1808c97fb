@@ -8,6 +8,7 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from app.server import create_app
 from tests.fixtures import build_fixtures
@@ -170,6 +171,177 @@ class HttpTests(unittest.TestCase):
         job = self._wait_job(resp.get_json()["jobs"]["a"]["id"])
         self.assertEqual(job["status"], "failed")
         self.assertIn("ZIP", job["error"])
+
+    # -- 原子受理：任一槽位不合格则整单不留痕 --------------------------------
+
+    def test_bad_extension_in_slot_b_rejects_whole_submission(self) -> None:
+        """B 槽选了 .txt：整单 400，A 槽不得登记、不得占工位、不得留目录。"""
+        client = self.app.test_client()
+        data_dir = Path(self.app.extensions["job_manager"].data_dir)
+        with open(self.manifest["batch_a"], "rb") as fa:
+            resp = client.post(
+                "/api/batches",
+                data={
+                    "batch_a": (fa, "batch_a.zip"),
+                    "batch_b": (io.BytesIO(b"plain text"), "notes.txt"),
+                },
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 400, resp.data)
+        payload = resp.get_json()
+        self.assertEqual(payload["slot"], "b")
+        self.assertIn("批次B", payload["error"])
+        self.assertIn(".zip", payload["error"])
+
+        # 批次列表里不应有任何这次提交的记录。
+        listing = client.get("/api/jobs").get_json()["jobs"]
+        self.assertEqual(listing, [])
+        # 暂存目录也应被清理干净。
+        self.assertEqual(list(data_dir.glob("*")), [])
+
+        # 只交 A 槽仍可正常受理，证明拒绝没有污染后续提交。
+        with open(self.manifest["batch_a"], "rb") as fa:
+            resp2 = client.post(
+                "/api/batches",
+                data={"batch_a": (fa, "batch_a.zip")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp2.status_code, 201, resp2.data)
+        job = self._wait_job(resp2.get_json()["jobs"]["a"]["id"])
+        self.assertEqual(job["status"], "done", job.get("error"))
+
+    def test_slot_b_write_failure_rolls_back_slot_a(self) -> None:
+        """B 槽写盘失败：整单 500 并指出槽位/原因，A 槽暂存一并清理，无批次记录。"""
+        client = self.app.test_client()
+        manager = self.app.extensions["job_manager"]
+        data_dir = Path(manager.data_dir)
+        original_stream_upload = manager.stream_upload
+
+        def failing_stream_upload(upload, job, chunk_size=1024 * 1024):
+            if job.slot == "b":
+                raise OSError("模拟磁盘写入失败 (no space left)")
+            return original_stream_upload(upload, job, chunk_size)
+
+        with patch.object(manager, "stream_upload", side_effect=failing_stream_upload):
+            with open(self.manifest["batch_a"], "rb") as fa, \
+                    open(self.manifest["batch_b"], "rb") as fb:
+                resp = client.post(
+                    "/api/batches",
+                    data={
+                        "batch_a": (fa, "batch_a.zip"),
+                        "batch_b": (fb, "batch_b.zip"),
+                    },
+                    content_type="multipart/form-data",
+                )
+
+        self.assertEqual(resp.status_code, 500, resp.data)
+        payload = resp.get_json()
+        self.assertEqual(payload["slot"], "b")
+        self.assertEqual(payload["reason"], "write_failed")
+        self.assertIn("批次B", payload["error"])
+        self.assertIn("写盘失败", payload["error"])
+
+        self.assertEqual(client.get("/api/jobs").get_json()["jobs"], [])
+        self.assertEqual(list(data_dir.glob("*")), [])
+        # 没有任何编排线程被启动，工位保持空闲。
+        self.assertEqual(manager.pool.active_count(), 0)
+
+    def test_write_failure_keeps_already_accepted_batches_running(self) -> None:
+        """新提交写盘失败不得影响此前已受理、正在工位上跑的批次。"""
+        client = self.app.test_client()
+        manager = self.app.extensions["job_manager"]
+
+        # 先正常受理一个批次并让它跑起来。
+        with open(self.manifest["batch_a"], "rb") as fa:
+            resp = client.post(
+                "/api/batches",
+                data={"batch_a": (fa, "batch_a.zip")},
+                content_type="multipart/form-data",
+            )
+        self.assertEqual(resp.status_code, 201)
+        running_id = resp.get_json()["jobs"]["a"]["id"]
+
+        original_stream_upload = manager.stream_upload
+
+        def failing_stream_upload(upload, job, chunk_size=1024 * 1024):
+            if job.slot == "b":
+                raise OSError("模拟磁盘写入失败")
+            return original_stream_upload(upload, job, chunk_size)
+
+        with patch.object(manager, "stream_upload", side_effect=failing_stream_upload):
+            with open(self.manifest["batch_b"], "rb") as fb:
+                bad = client.post(
+                    "/api/batches",
+                    data={"batch_b": (fb, "batch_b.zip")},
+                    content_type="multipart/form-data",
+                )
+        self.assertEqual(bad.status_code, 500)
+
+        # 早先受理的批次照常跑完；失败的提交没有留下第二条记录。
+        running = self._wait_job(running_id)
+        self.assertEqual(running["status"], "done", running.get("error"))
+        listing = client.get("/api/jobs").get_json()["jobs"]
+        self.assertEqual(len(listing), 1)
+        self.assertEqual(listing[0]["id"], running_id)
+
+    def test_staging_does_not_block_other_requests(self) -> None:
+        """大包暂存期间不持全局锁：别的请求能轮询、也能成功提交别的批次。"""
+        client = self.app.test_client()
+        manager = self.app.extensions["job_manager"]
+        entered = threading.Event()
+        release = threading.Event()
+
+        original_stream_upload = manager.stream_upload
+
+        def gated_stream_upload(upload, job, chunk_size=1024 * 1024):
+            if job.slot == "a":
+                entered.set()
+                if not release.wait(timeout=10):
+                    raise TimeoutError("gate 未释放")
+            return original_stream_upload(upload, job, chunk_size)
+
+        with patch.object(manager, "stream_upload", side_effect=gated_stream_upload):
+            holder = threading.Thread(
+                target=lambda: client.post(
+                    "/api/batches",
+                    data={"batch_a": (io.BytesIO(b"x" * 4096), "big.zip")},
+                    content_type="multipart/form-data",
+                ),
+                daemon=True,
+            )
+            holder.start()
+            self.assertTrue(entered.wait(timeout=5), "暂存线程应已进入写盘阶段")
+
+            # 暂存挂起期间：轮询立即可用，且看不到未受理的暂存批次。
+            listing = client.get("/api/jobs").get_json()["jobs"]
+            self.assertEqual(listing, [])
+            health = client.get("/api/health").get_json()
+            self.assertTrue(health["ok"])
+
+            # 另一请求并发提交 B 槽并成功受理、跑完。
+            with open(self.manifest["batch_b"], "rb") as fb:
+                other = client.post(
+                    "/api/batches",
+                    data={"batch_b": (fb, "batch_b.zip")},
+                    content_type="multipart/form-data",
+                )
+            self.assertEqual(other.status_code, 201, other.data)
+            other_job = self._wait_job(other.get_json()["jobs"]["b"]["id"])
+            self.assertEqual(other_job["status"], "done", other_job.get("error"))
+
+            release.set()
+            holder.join(timeout=15)
+            self.assertFalse(holder.is_alive())
+
+        # 暂存放行后 A 槽也受理成功，两批最终都在列表里。
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            ids = {j["id"] for j in client.get("/api/jobs").get_json()["jobs"]}
+            if len(ids) == 2:
+                break
+            time.sleep(0.2)
+        ids = {j["id"] for j in client.get("/api/jobs").get_json()["jobs"]}
+        self.assertEqual(len(ids), 2)
 
 
 if __name__ == "__main__":

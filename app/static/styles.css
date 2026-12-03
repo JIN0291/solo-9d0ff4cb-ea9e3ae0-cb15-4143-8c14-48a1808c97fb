@@ -92,6 +92,16 @@ main { padding: 28px 0 48px; }
 }
 .slot-drop:hover, .slot-drop.dragover { border-color: var(--primary); background: var(--blue-bg); }
 .slot-drop:focus-within { outline: 3px solid rgba(47, 84, 235, .35); outline-offset: 2px; }
+.slot-drop.slot-error {
+  border-color: var(--red);
+  background: var(--red-bg);
+  animation: slot-shake .3s ease-in-out 0s 2;
+}
+@keyframes slot-shake {
+  0%, 100% { transform: translateX(0); }
+  25% { transform: translateX(-5px); }
+  75% { transform: translateX(5px); }
+}
 /* 视觉隐藏但保持可聚焦、可由 label 激活（比 hidden 属性兼容性更好） */
 .file-input-hidden {
   position: absolute;

@@ -71,6 +71,18 @@
     formMsg.classList.toggle("ok", !!ok);
   }
 
+  // 受理失败时按后端返回的槽位高亮对应的拖放区（文件名有误 / 写盘失败）。
+  function clearSlotErrors() {
+    ["a", "b"].forEach((slot) => {
+      document.getElementById("drop-" + slot).classList.remove("slot-error");
+    });
+  }
+
+  function markSlotError(slot) {
+    if (slot !== "a" && slot !== "b") return;
+    document.getElementById("drop-" + slot).classList.add("slot-error");
+  }
+
   // ---------- 提交 ----------
   form.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -81,6 +93,7 @@
       showFormMsg("请至少选择一个批次 ZIP", false);
       return;
     }
+    clearSlotErrors();
     submitBtn.disabled = true;
     submitBtn.textContent = "提交中…";
     showFormMsg("正在上传并创建批次任务…", true);
@@ -88,6 +101,7 @@
       const resp = await fetch("/api/batches", { method: "POST", body: fd });
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
+        if (data.slot) markSlotError(data.slot);
         throw new Error(data.error || ("提交失败（HTTP " + resp.status + "）"));
       }
       const created = Object.values(data.jobs || {}).filter(Boolean);

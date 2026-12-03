@@ -16,6 +16,8 @@
 
 from __future__ import annotations
 
+import os
+import shutil
 import threading
 import time
 import uuid
@@ -158,7 +160,16 @@ def render_page_task(src_path: str, thumb_path: str,
 
 
 class JobManager:
-    """持有全部批次任务与共享工位池。"""
+    """持有全部批次任务与共享工位池。
+
+    提交受理分两步走，保证一次多槽提交的原子性：
+
+    1. :meth:`stage_job` 只在数据目录里预建任务目录并流式写盘，
+       **不登记进批次列表、不派工位**；别的请求仍可正常提交与轮询；
+    2. 所有槽位都完整落盘后 :meth:`accept_jobs` 在同一把锁内一起登记
+       并启动编排线程；任一槽位写盘失败则 :meth:`discard_staged`
+       清掉本次全部暂存目录，批次列表不留任何记录。
+    """
 
     def __init__(self, data_dir: str | Path = "data", stations: int = 2) -> None:
         self.data_dir = Path(data_dir)
@@ -169,15 +180,65 @@ class JobManager:
 
     # -- 生命周期 -----------------------------------------------------------
 
-    def create_job(self, original_name: str, slot: str | None = None) -> Job:
+    def _prepare_job_dirs(self, original_name: str, slot: str | None) -> Job:
         job_id = uuid.uuid4().hex[:12]
         job = Job(job_id, slot, original_name, self.data_dir)
         job.dir.mkdir(parents=True, exist_ok=True)
         for directory in (job.outer_dir, job.volumes_dir, job.thumbs_dir):
             directory.mkdir(parents=True, exist_ok=True)
+        return job
+
+    def stage_job(self, original_name: str, slot: str | None = None) -> Job:
+        """预建任务目录但不登记、不派工（提交暂存阶段）。
+
+        调用方随后应把上传内容流式写入 ``job.input_zip``；暂存中的批次
+        不会出现在 :meth:`list_jobs` 中。
+        """
+        return self._prepare_job_dirs(original_name, slot)
+
+    def stream_upload(self, upload: Any, job: Job,
+                      chunk_size: int = 1024 * 1024) -> Path:
+        """把上传文件对象按固定块流式写入暂存的 ``input.zip``。
+
+        分块拷贝控制内存占用（适配 2GB 大包），写完 flush + fsync，
+        保证受理前数据已完整落盘。读流或写盘失败时抛出 OSError，
+        由提交受理逻辑回滚本次暂存。
+        """
+        job.input_zip.parent.mkdir(parents=True, exist_ok=True)
+        with open(job.input_zip, "wb") as out:
+            while True:
+                chunk = upload.read(chunk_size)
+                if not chunk:
+                    break
+                out.write(chunk)
+            out.flush()
+            os.fsync(out.fileno())
+        return job.input_zip
+
+    def accept_jobs(self, jobs: list[Job]) -> None:
+        """全部槽位落盘成功后，原子登记并一起派给工位。
+
+        登记在同一把锁内完成：批次列表里要么看不到这次提交，
+        要么看到的是完整的一批；登记完成后才启动编排线程。
+        """
         with self._jobs_lock:
-            self._jobs[job_id] = job
-        job.add_event(f"已接收批次「{original_name}」，等待调度")
+            for job in jobs:
+                self._jobs[job.id] = job
+        for job in jobs:
+            job.add_event(f"已接收批次「{job.original_name}」，等待调度")
+            self.launch(job)
+
+    def discard_staged(self, jobs: list[Job]) -> None:
+        """受理失败时清掉本次暂存的任务目录（不触碰批次列表）。"""
+        for job in jobs:
+            shutil.rmtree(job.dir, ignore_errors=True)
+
+    def create_job(self, original_name: str, slot: str | None = None) -> Job:
+        """登记一个批次（直接建任务的兼容入口，流水线自测也用它）。"""
+        job = self._prepare_job_dirs(original_name, slot)
+        with self._jobs_lock:
+            self._jobs[job.id] = job
+        job.add_event(f"已接收批次「{job.original_name}」，等待调度")
         return job
 
     def launch(self, job: Job) -> threading.Thread:

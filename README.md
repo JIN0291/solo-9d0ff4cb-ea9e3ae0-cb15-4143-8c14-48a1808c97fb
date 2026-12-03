@@ -6,6 +6,13 @@
 
 - 网页可一次提交两个批次（`批次 A` / `批次 B`，也可只交一批），也支持两个标签页
   各自并发提交；
+- **一次提交按原子单元受理**：两槽先全部通过文件名（`.zip`）检查，再逐槽**分块流式
+  写盘**（1MB/块 + fsync，适配 2GB 大包），全部完整落盘后才**一起**登记进批次列表并
+  交给工位。任一槽位文件名有误（HTTP 400）或写盘失败（HTTP 500），整单拒绝：页面
+  指出具体槽位与原因（对应拖放区红框抖动）、批次列表不留记录、本次暂存目录全部清掉；
+  暂存期间不持全局锁，别的请求仍可提交、轮询进度，已受理批次照常运行；
+- **受理后才发现 ZIP 内容损坏**（伪装包 / 截断 / 无 PNG 等）仍按原规则只让该批失败、
+  单独在卡片上报告，不影响同次或其它批次；
 - **展开与渲染共用两个工位**：一个固定 2 线程的任务池同时承担外层/子 ZIP 解压、
   PNG 解码缩图、样张合成；同一批的多页缩图最多两路并行，两批同时派出的任务在
   同一队列里公平调度、全部跑完（已用并发测试与线上峰值 `peak_active=2` 验证）；
@@ -27,7 +34,7 @@ app/
   __init__.py
   pool.py          # StationPool：两个共用工位的任务队列
   imaging.py       # 安全解包(zip-slip 防护)、自然排序、缩图、样张几何与绘制、字体
-  jobs.py          # Job 状态 + JobManager 批次编排（每批一个编排线程）
+  jobs.py          # Job 状态 + JobManager（原子受理：stage/stream/accept/discard + 批次编排）
   server.py        # Flask 路由 / API / 应用工厂（gunicorn 入口 app.server:app）
   templates/index.html
   static/styles.css
@@ -107,7 +114,7 @@ docker compose down
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
 | `GET` | `/` | 上传与进度页面 |
-| `POST` | `/api/batches` | `multipart/form-data`，字段 `batch_a`、`batch_b`（均可选，至少一个）；返回各槽位 `{id,name,slot}` |
+| `POST` | `/api/batches` | `multipart/form-data`，字段 `batch_a`、`batch_b`（均可选，至少一个）；原子受理，成功返回各槽位 `{id,name,slot}`；失败返回 `{error,slot,reason}`（`reason` 为 `bad_extension`/`write_failed`） |
 | `GET` | `/api/jobs` | 全部批次状态（前端轮询） |
 | `GET` | `/api/jobs/<id>` | 单批状态：阶段、计数、册列表、失败页、事件、`sheet_url` |
 | `GET` | `/api/jobs/<id>/sheet` | 预览样张 PNG；加 `?dl=1` 为附件下载（文件名含中文） |
@@ -129,7 +136,7 @@ ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，�
 ### 本次实际执行过的验证（开发环境 Python 3.11 / Flask 3.0.3 / Pillow 10.4.0）
 
 1. `python -m compileall app tests` 通过；`node --check app/static/app.js` 通过。
-2. 全量 unittest **12 项全部通过**：
+2. 全量 unittest **19 项全部通过**（在原 12 项基础上新增 7 项）：
    - 自然排序：`page_1 < page_2 < page_10 < page_100`；中文册名
      `第一册 < 第二册 < 第三册 < 第十册 < 第十一册`；带子目录页名排序；
    - 工位池屏障测试：2 个任务在 2 工位上真正并行（单工位会死锁超时），
@@ -141,21 +148,29 @@ ZIP 顺序；`batch_bad.zip` 的 `坏册/broken.png` 是截断的真实 PNG，�
      并发的 `batch_a` 正常出样张；
    - 非法 ZIP、空提交、错误扩展名、404、样张 409 等错误路径；
    - Flask test_client：一个 multipart 请求带两批、轮询、下载 PNG 魔数与
-     `Content-Disposition`、两个线程分别 POST 坏/好批次的隔离。
-3. 用 **gunicorn（与 Dockerfile 相同的入口和参数）** 实启服务，`curl` 与
-   `/tmp/proof-e2e/drive.py` 做了真实 HTTP 端到端：
-   - 一次表单提交 `batch_a + batch_b`：分别 5 页 / 3 页全部成功，下载到
-     `sheet_a.png`（134KB）、`sheet_b.png`（93KB），响应头
-     `filename*=UTF-8''batch_a_缩略样张.png` 正确；
+     `Content-Disposition`、两个线程分别 POST 坏/好批次的隔离；
+   - **原子受理（本轮新增）**：B 槽 `.txt` 整单 400 且批次列表为空、暂存目录清空；
+     B 槽写盘失败整单 500 并回滚 A 槽暂存；写盘失败不影响此前已受理批次；
+     大包暂存挂起期间其它请求可轮询、可并发提交；
+   - **字体回退（本轮新增）**：只设 `PROOFSHEET_FONT` 时粗体也回退到该中文字体、
+     显式 `PROOFSHEET_FONT_BOLD` 优先、候选去重。
+3. 用 **gunicorn（与 Dockerfile 相同的入口和参数）** 实启服务，真实 HTTP 端到端：
+   - 一次表单提交 `batch_a + batch_b`：分别 5 页 / 3 页全部成功，样张 PNG 魔数与
+     `Content-Disposition`（`filename*=UTF-8''batch_a_缩略样张.png`）正确；
+   - B 槽 `.txt`：400 且响应 `slot=b, reason=bad_extension`，批次列表无新增、
+     数据目录无暂存残留；
+   - 故障注入服务（B 槽写盘抛 `OSError`）：500 且 `slot=b, reason=write_failed`，
+     两槽暂存目录全部清理、工位无任务派出，随后的正常提交仍受理成功（9/9）；
+   - **300MB 大包限速上传**：传输中 16 次 `/api/health` 采样最大延迟 0.01s，
+     中途并发提交的小批次受理并 `done`，服务进程 RSS 始终约 57MB（证明分块流式、
+     没有整包进内存）；无 PNG 的大包受理后按原规则单独 `failed`；
    - 两线程并发提交坏批 + 好批：坏批失败页为 `坏册/broken.png`、取样张 409；
      好批完成；`/api/health` 记录 `peak_active=2`；
-   - 人工查看生成的两张样张 PNG：中文册名/计数、页名、颜色顺序、版面均正确
-     （初次本地验证时发现粗体册名在“仅有一款常规中文字体”的环境回落 DejaVu
-     出现豆腐块，已修复为粗体候选回退常规 CJK 字体，重启后复验正常；
-     Docker 镜像内置 Noto CJK Bold，不受此问题影响）。
-4. 前端 DOM 冒烟：用 jsdom 加载真实页面与 `app.js`、把 `fetch` 指向运行中的
-   服务，验证卡片渲染、轮询更新、失败页与样张 `<img>` 挂载（见
-   `tests/` 之外的临时脚本，未纳入仓库）。
+   - 人工查看生成的样张 PNG：装入文泉驿中文字体后，中文册名/计数、页名、颜色顺序、
+     版面均正确（粗体册名在“仅有一款常规中文字体”环境回落 DejaVu 出豆腐块的问题，
+     本轮已修复为粗体候选回退常规 CJK 字体；Docker 镜像内置 Noto CJK Bold，本就正常）。
+4. 前端 DOM 冒烟：用 jsdom 加载真实页面与 `app.js`，模拟 B 槽 `.txt` 提交失败，
+   验证错误文案、B 槽红框高亮（A 槽不误亮）、再次成功提交后高亮清除与卡片渲染（8/8）。
 
 ## 尚未完成 / 已知限制
 
